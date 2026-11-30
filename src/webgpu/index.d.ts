@@ -230,6 +230,7 @@ export class WebGPUPathTracer extends EventDispatcher<WebGPUPathTracerEventMap> 
 	synchronizeRenderSize: boolean;
 	renderToCanvas: boolean;
 	generateMissingAttributes: boolean;
+	inlineBVHTriangles: boolean;
 	commonAttributes: Array<string>;
 	stableNoise: boolean;
 	pause: boolean;

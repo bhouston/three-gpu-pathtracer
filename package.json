@@ -64,7 +64,7 @@
     "rollup": "^2.70.0",
     "simple-git": "^3.10.0",
     "three": "^0.187.0",
-    "three-mesh-bvh": "^0.10.0",
+    "three-mesh-bvh": "file:submodules/three-mesh-bvh",
     "typescript": "^5.9.2",
     "vite": "^8.2.2",
     "yargs": "^17.5.1"
@@ -80,7 +80,8 @@
     "screenshot-diff": "node ./scripts/regression-test.js",
     "build": "rollup -c",
     "lint": "eslint \"./src/**/*.{js,ts}\" \"./example/*.js\" && tsc --noEmit",
-    "prepublishOnly": "npm run build"
+    "prepublishOnly": "npm run build",
+    "prepare:bvh": "npm run build-silent --prefix submodules/three-mesh-bvh"
   },
   "repository": {
     "type": "git",

@@ -1,5 +1,5 @@
 import { BufferAttribute, BufferGeometry, StructTypeNode, Vector4, SkinnedMesh, Matrix3, Matrix4, Raycaster, Triangle, Vector3, MeshBasicMaterial, DoubleSide } from 'three/webgpu';
-import { BVHComputeData, intersectRayTriangle, bvhNodeBoundsStruct, bvhNodeStruct, rayStruct, wgslTagFn, contextProxyFn } from 'three-mesh-bvh/webgpu';
+import { BVHComputeData, intersectRayTriangle, bvhNodeBoundsStruct, bvhNodeStruct, rayStruct, wgslTagFn, wgslTagCode, contextProxyFn } from 'three-mesh-bvh/webgpu';
 import { float, uint } from 'three/tsl';
 import { SkinnedMeshBVH, MeshBVH, SAH, NOT_INTERSECTED, INTERSECTED, STOP_TRAVERSAL, OrientedBox } from 'three-mesh-bvh';
 import { getFogShadowDistanceFn } from './medium.wgsl.js';
@@ -415,9 +415,16 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 					for ( var ti = offset; ti < offset + count; ti = ti + 1u ) {
 
 						let indices = ${ fns.getTriangleIndices }( ti, indexOffset );
+						${ this.inlineTriangles ? wgslTagCode`
+						let triangle = ${ fns.getTriangle }( ti, indexOffset, attributesOffset );
+						let a = triangle[ 2 ];
+						let b = a + triangle[ 0 ];
+						let c = a + triangle[ 1 ];
+					` : wgslTagCode`
 						let a = ${ fns.getVertexPosition }( indices.x, attributesOffset );
 						let b = ${ fns.getVertexPosition }( indices.y, attributesOffset );
 						let c = ${ fns.getVertexPosition }( indices.z, attributesOffset );
+					` }
 
 						var triResult = ${ intersectRayTriangle }( ray, a, b, c, 0.0 );
 						triResult.dist *= ${ scratchRayScalar };
@@ -465,9 +472,16 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 					for ( var ti = offset; ti < offset + count; ti = ti + 1u ) {
 
 						let indices = ${ fns.getTriangleIndices }( ti, indexOffset );
+						${ this.inlineTriangles ? wgslTagCode`
+						let triangle = ${ fns.getTriangle }( ti, indexOffset, attributesOffset );
+						let a = triangle[ 2 ];
+						let b = a + triangle[ 0 ];
+						let c = a + triangle[ 1 ];
+					` : wgslTagCode`
 						let a = ${ fns.getVertexPosition }( indices.x, attributesOffset );
 						let b = ${ fns.getVertexPosition }( indices.y, attributesOffset );
 						let c = ${ fns.getVertexPosition }( indices.z, attributesOffset );
+					` }
 
 						var triResult = ${ intersectRayTriangle }( ray, a, b, c, 0.0 );
 						triResult.dist *= ${ scratchRayScalar };
@@ -560,9 +574,16 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 					for ( var ti = offset; ti < offset + count; ti = ti + 1u ) {
 
 						let indices = ${ fns.getTriangleIndices }( ti, indexOffset );
+						${ this.inlineTriangles ? wgslTagCode`
+						let triangle = ${ fns.getTriangle }( ti, indexOffset, attributesOffset );
+						let a = triangle[ 2 ];
+						let b = a + triangle[ 0 ];
+						let c = a + triangle[ 1 ];
+					` : wgslTagCode`
 						let a = ${ fns.getVertexPosition }( indices.x, attributesOffset );
 						let b = ${ fns.getVertexPosition }( indices.y, attributesOffset );
 						let c = ${ fns.getVertexPosition }( indices.z, attributesOffset );
+					` }
 
 						var triResult = ${ intersectRayTriangle }( ray, a, b, c, 0.0 );
 						triResult.dist *= ${ scratchRayScalar };
@@ -695,8 +716,9 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 
 		const { storage, attributeLayout } = this;
 		const { indexOffset, attributesOffset, primitiveOffset, primitiveCount } = this._getObjectInfoAt( objectIndex );
-		const indices = storage.geometry.proxyNode.value.array;
-		const attributes = new Float32Array( indices.buffer, indices.byteOffset, indices.length );
+		const geometry = storage.geometry.proxyNode.value.array;
+		const indices = this.inlineTriangles ? storage.triangles.proxyNode.value.array : geometry;
+		const attributes = new Float32Array( geometry.buffer, geometry.byteOffset, geometry.length );
 		const records = storage.objects.proxyNode.value.array;
 		_recordMatrix.fromArray( new Float32Array( records.buffer, records.byteOffset, records.length ), objectIndex * objectRecordStruct.getLength() );
 
@@ -708,9 +730,11 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 		for ( let i = primitiveOffset; i < primitiveOffset + primitiveCount; i ++ ) {
 
 			const i3 = indexOffset + i * 3;
-			a.fromArray( attributes, positionsOffset + indices[ i3 ] * stride ).applyMatrix4( _recordMatrix );
-			b.fromArray( attributes, positionsOffset + indices[ i3 + 1 ] * stride ).applyMatrix4( _recordMatrix );
-			c.fromArray( attributes, positionsOffset + indices[ i3 + 2 ] * stride ).applyMatrix4( _recordMatrix );
+			const step = this.inlineTriangles ? 4 : 1;
+			const base = this.inlineTriangles ? i3 * 4 + 3 : i3;
+			a.fromArray( attributes, positionsOffset + indices[ base ] * stride ).applyMatrix4( _recordMatrix );
+			b.fromArray( attributes, positionsOffset + indices[ base + step ] * stride ).applyMatrix4( _recordMatrix );
+			c.fromArray( attributes, positionsOffset + indices[ base + step * 2 ] * stride ).applyMatrix4( _recordMatrix );
 			callback( _triangle, i );
 
 		}

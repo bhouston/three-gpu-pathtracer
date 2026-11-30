@@ -63,7 +63,7 @@ const BUDGET_MAX_STEP = 2;
 const MIN_FRAME_BUDGET = 4096;
 
 // the options the mesh geometry bvhs are built with and how many workers build them at once
-const MESH_BVH_OPTIONS = { strategy: SAH, targetLeafSize: 5 };
+const MESH_BVH_OPTIONS = { strategy: SAH, targetLeafSize: 1, primitiveIntersectCost: 1 };
 const MAX_BVH_WORKERS = 4;
 
 // the stages before a scene renders, in order
@@ -819,6 +819,13 @@ export class WebGPUPathTracer extends EventDispatcher {
 		this.generateMissingAttributes = true;
 
 		/**
+		 * Store triangle vertices inline in the GPU BVH to trade memory for ray traversal speed.
+		 * Set before calling setScene.
+		 * @type {boolean}
+		 */
+		this.inlineBVHTriangles = true;
+
+		/**
 		 * Vertex attributes every geometry is expected to provide.
 		 * @type {Array<string>}
 		 * @default [ 'normal', 'tangent' ]
@@ -1148,7 +1155,7 @@ export class WebGPUPathTracer extends EventDispatcher {
 		shadingModel.updateFeatures();
 
 		// Build TLAS and compute functions
-		const bvhData = new PathtracerBVHComputeData( scene, shadingModel );
+		const bvhData = new PathtracerBVHComputeData( scene, shadingModel, { inlineTriangles: this.inlineBVHTriangles } );
 		await bvhData.update();
 
 		if ( signal.aborted ) {
