@@ -1,7 +1,7 @@
 import { BufferAttribute, BufferGeometry, StructTypeNode, Vector4, SkinnedMesh, Matrix3, Matrix4, Raycaster, Triangle, Vector3, MeshBasicMaterial, DoubleSide } from 'three/webgpu';
-import { BVHComputeData, intersectRayTriangle, bvhNodeStruct, rayStruct, wgslTagFn, wgslTagCode, contextProxyFn } from 'three-mesh-bvh/webgpu';
-import { float, uint } from 'three/tsl';
-import { nodeHitMask, rayNodeHits, toTraversalRay } from 'three-mesh-bvh/src/webgpu/shapecastFns/rayShapecastUtils.js';
+import { BVHComputeData, bvhNodeStruct, rayStruct, wgslTagFn, wgslTagCode, contextProxyFn } from 'three-mesh-bvh/webgpu';
+import { float, uint, vec3 } from 'three/tsl';
+import { rayNodeDistance, toTraversalRay, traversalRayStruct } from 'three-mesh-bvh/src/webgpu/shapecastFns/rayShapecastUtils.js';
 import { SkinnedMeshBVH, MeshBVH, SAH, NOT_INTERSECTED, INTERSECTED, STOP_TRAVERSAL, OrientedBox } from 'three-mesh-bvh';
 import { getFogShadowDistanceFn } from './medium.wgsl.js';
 import { ifFeature } from './features.js';
@@ -287,6 +287,7 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 	useTransparencyRaycastFn() {
 
 		const { storage, fns } = this;
+		const { objects, triangles } = storage;
 
 		// the shading model decides how a material's surfaces are hit and its volume traversed
 		const getHitOpacity = contextProxyFn( 'shadingModel.fns.getHitOpacity' );
@@ -294,152 +295,100 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 
 		// the object being traversed, set when the ray is transformed into its space
 		const currentObjectIndex = uint().toVar( 'bvh_objectIndex' );
-		const scratchRayScalar = float( 1.0 ).toVar( 'bvh_rayScalar' );
 
+		// The distance to the end of the ray or the closest hit so far, and that hit as the barycoords of
+		// its second and third vertex, the determinant, its triangle and its object. A hit writes these
+		// alone and the result is derived from them once the traversal is complete, as in three-mesh-bvh.
+		const closest = float().toVar( 'bvh_pathClosestDist' );
+		const closestHit = vec3().toVar( 'bvh_pathClosestHit' );
+		const closestTriangle = uint().toVar( 'bvh_pathClosestTriangle' );
+		const closestObject = uint().toVar( 'bvh_pathClosestObject' );
 
-		// The vectorized slab test loses precision at a parallel ray on a quantized face.
-		// Test those rare rays against decoded bounds using the exact parallel slab rule.
-		const safeNodeHits = wgslTagFn/* wgsl */`
-			fn pathSafeNodeHits( ray: ${ rayStruct }, node: ${ bvhNodeStruct }, octinv4: u32, scaleToWorld: f32, limit: f32 ) -> u32 {
+		// Tests the ray against triangle "ti" with nothing called for the inline records, declaring the
+		// triangle's "indices", the barycoords "u" and "v" of its second and third vertex, the determinant
+		// "det", the world distance "dist" and whether the ray hits it in front of its origin as "isHit".
+		const testTriangle = () => wgslTagCode/* wgsl */`
+			${ this.inlineTriangles ? wgslTagCode/* wgsl */`
+			let base = indexOffset + ti * 3u;
+			let record0 = ${ triangles }[ base ];
+			let record1 = ${ triangles }[ base + 1u ];
+			let record2 = ${ triangles }[ base + 2u ];
+			let edge1 = bitcast<vec3f>( record0.xyz );
+			let edge2 = bitcast<vec3f>( record1.xyz );
+			let a = bitcast<vec3f>( record2.xyz );
+			let indices = vec3u( record0.w, record1.w, record2.w );
+			` : wgslTagCode/* wgsl */`
+			let indices = ${ fns.getTriangleIndices }( ti, indexOffset );
+			let a = ${ fns.getVertexPosition }( indices.x, attributesOffset );
+			let edge1 = ${ fns.getVertexPosition }( indices.y, attributesOffset ) - a;
+			let edge2 = ${ fns.getVertexPosition }( indices.z, attributesOffset ) - a;
+			` }
+			let n = cross( edge1, edge2 );
+			let det = - dot( ray.direction, n );
+			let invdet = 1.0 / det;
+			let AO = ray.origin - a;
+			let DAO = cross( AO, ray.direction );
+			let u = dot( edge2, DAO ) * invdet;
+			let v = - dot( edge1, DAO ) * invdet;
+			let t = dot( AO, n ) * invdet;
+			let dist = t * ray.distScale;
+			let isHit = abs( det ) >= 1e-15 && u >= 0.0 && v >= 0.0 && u + v <= 1.0 && t >= 0.0;
+		`;
 
-				if ( all( abs( ray.direction ) > vec3f( 1e-15 ) ) ) {
+		// the reciprocal direction and distance scale of the ray are derived once per object rather than per node
+		const transformShapeFn = wgslTagFn/* wgsl */`
+			fn transformRay( ray: ptr<function, ${ traversalRayStruct }>, objectIndex: u32 ) -> bool {
 
-					let prepared = ${ toTraversalRay }( ray.origin, ray.direction, ray.maxDist, scaleToWorld );
-					return ${ rayNodeHits }( prepared, node, octinv4, limit );
-
-				}
-
-				let exponents = ( vec3u( node.exponents ) >> vec3u( 0u, 8u, 16u ) ) & vec3u( 0xffu );
-				let scale = bitcast<vec3f>( exponents << vec3u( 23u ) );
-				let parallel = ray.direction == vec3f( 0.0 );
-				let invDir = 1.0 / select( ray.direction, vec3f( 1.0 ), parallel );
-				var mask = 0u;
-				for ( var h = 0u; h < 2u; h ++ ) {
-
-					var hits = vec4<bool>( false );
-					for ( var i = 0u; i < 4u; i ++ ) {
-
-						let shift = 8u * i;
-						let low = vec3u( node.lo[ h ], node.lo[ h + 2u ], node.lo[ h + 4u ] );
-						let high = vec3u( node.hi[ h ], node.hi[ h + 2u ], node.hi[ h + 4u ] );
-						let boxMin = node.origin + vec3f( ( low >> vec3u( shift ) ) & vec3u( 255u ) ) * scale;
-						let boxMax = node.origin + vec3f( ( high >> vec3u( shift ) ) & vec3u( 255u ) ) * scale;
-						if ( any( boxMin > boxMax ) || any( parallel & ( ( ray.origin < boxMin ) | ( ray.origin > boxMax ) ) ) ) { continue; }
-						let a = ( boxMin - ray.origin ) * invDir;
-						let b = ( boxMax - ray.origin ) * invDir;
-						let lower = select( min( a, b ), vec3f( - 3.402823e38 ), parallel );
-						let upper = select( max( a, b ), vec3f( 3.402823e38 ), parallel );
-						let t0 = max( max( max( lower.x, lower.y ), lower.z ), 0.0 );
-						let t1 = min( min( upper.x, upper.y ), upper.z );
-						hits[ i ] = t1 >= t0 && t0 * scaleToWorld <= limit;
-
-					}
-					mask |= ${ nodeHitMask }( node.childMeta[ h ], octinv4, hits );
-
-				}
-				return mask;
+				let toLocal = ${ objects }[ objectIndex ].inverseMatrixWorld;
+				let origin = ( toLocal * vec4f( ray.origin, 1.0 ) ).xyz;
+				let direction = ( toLocal * vec4f( ray.direction, 0.0 ) ).xyz;
+				let len = length( direction );
+				*ray = ${ toTraversalRay }( origin, direction / len, ray.maxDist, 1.0 / len );
+				${ currentObjectIndex } = objectIndex;
+				return true;
 
 			}
 		`;
 
-		// the traversal shared by the first hit and shadow rays, bounded by the ray's "maxDist" - 0 means unbounded
-		const raycastOptions = {
-			shapeStruct: rayStruct,
-			resultStruct: intersectionResultStruct,
-
-			octantFn: wgslTagFn/* wgsl */`
-				fn rayOctant( ray: ${ rayStruct } ) -> u32 {
-
-					return dot( vec3u( ray.direction < vec3f( 0.0 ) ), vec3u( 4u, 2u, 1u ) );
-
-				}
-			`,
-			nodeHitsFn: wgslTagFn/* wgsl */`
-				fn pathRayNodeHits( ray: ${ rayStruct }, node: ${ bvhNodeStruct }, octinv4: u32, result: ptr<function, ${ intersectionResultStruct }> ) -> u32 {
-
-					var limit = select( 3.402823e38, ray.maxDist, ray.maxDist > 0.0 );
-					if ( result.didHit ) { limit = min( limit, result.dist ); }
-					return ${ safeNodeHits }( ray, node, octinv4, ${ scratchRayScalar }, limit );
-
-				}
-			`,
-
-			transformShapeFn: wgslTagFn/* wgsl */`
-				fn transformRay( ray: ptr<function, ${ rayStruct }>, objectIndex: u32 ) -> bool {
-
-					let toLocal = ${ storage.objects }[ objectIndex ].inverseMatrixWorld;
-					ray.origin = ( toLocal * vec4f( ray.origin, 1.0 ) ).xyz;
-					ray.direction = ( toLocal * vec4f( ray.direction, 0.0 ) ).xyz;
-
-					let len = length( ray.direction );
-					ray.direction /= len;
-					${ scratchRayScalar } = 1.0 / len;
-					${ currentObjectIndex } = objectIndex;
-					return true;
-
-				}
-			`,
-			transformResultFn: wgslTagFn/* wgsl */`
-				fn transformResult( hit: ptr<function, ${ intersectionResultStruct }>, objectIndex: u32 ) -> void {
-
-					let toLocal = ${ storage.objects }[ objectIndex ].inverseMatrixWorld;
-					hit.normal = normalize( ( transpose( toLocal ) * vec4f( hit.normal, 0.0 ) ).xyz );
-					hit.objectIndex = objectIndex;
-
-				}
-			`,
-			resetShapeFn: wgslTagFn/* wgsl */`
-				fn resetRayScalar( objectIndex: u32 ) -> void {
-
-					${ scratchRayScalar } = 1.0;
-
-				}
-			`,
-		};
-
 		// the nearest hit on the material's visible side, past fully transparent and alpha tested surfaces
-		fns.raycastFirstHit = this.getShapecastFn( {
-			...raycastOptions,
-			name: 'raycastFirstHit',
+		const firstHitTraversal = this.getShapecastFn( {
+			name: 'raycastFirstHitTraversal',
+			shapeStruct: traversalRayStruct,
+			resultStruct: intersectionResultStruct,
+			transformShapeFn,
+
+			nodeDistanceFn: wgslTagFn/* wgsl */`
+				fn firstHitNodeDistance( ray: ${ traversalRayStruct }, node: ${ bvhNodeStruct }, result: ptr<function, ${ intersectionResultStruct }> ) -> vec4f {
+
+					// skip the bounds beyond the end of the ray or the closest hit so far
+					let dist = ${ rayNodeDistance }( ray, node ) * ray.distScale;
+					return select( dist, vec4f( - 1.0 ), dist >= vec4f( ${ closest } ) );
+
+				}
+			`,
 			intersectRangeFn: wgslTagFn/* wgsl */`
-				fn intersectRange( ray: ${ rayStruct }, offset: u32, count: u32, indexOffset: u32, attributesOffset: u32, result: ptr<function, ${ intersectionResultStruct }> ) -> u32 {
+				fn intersectRange( ray: ${ traversalRayStruct }, offset: u32, count: u32, indexOffset: u32, attributesOffset: u32, result: ptr<function, ${ intersectionResultStruct }> ) -> u32 {
 
 					var didHit = false;
 					for ( var ti = offset; ti < offset + count; ti = ti + 1u ) {
 
-						let indices = ${ fns.getTriangleIndices }( ti, indexOffset );
-						${ this.inlineTriangles ? wgslTagCode`
-						let triangle = ${ fns.getTriangle }( ti, indexOffset, attributesOffset );
-						let a = triangle[ 2 ];
-						let b = a + triangle[ 0 ];
-						let c = a + triangle[ 1 ];
-					` : wgslTagCode`
-						let a = ${ fns.getVertexPosition }( indices.x, attributesOffset );
-						let b = ${ fns.getVertexPosition }( indices.y, attributesOffset );
-						let c = ${ fns.getVertexPosition }( indices.z, attributesOffset );
-					` }
-
-						var triResult = ${ intersectRayTriangle }( ray, a, b, c, 0.0 );
-						triResult.dist *= ${ scratchRayScalar };
-						if ( triResult.didHit && ( ray.maxDist <= 0.0 || triResult.dist < ray.maxDist ) && ( ! result.didHit || triResult.dist < result.dist ) ) {
+						${ testTriangle() }
+						if ( isHit && dist < ${ closest } ) {
 
 							// partial opacity is resolved at surface processing, but faces on the side the material
 							// doesn't render, fully transparent and alpha tested surfaces are skipped here
-							let object = ${ storage.objects }[ ${ currentObjectIndex } ];
-							let opacity = ${ getHitOpacity }( object.materialIndex, object.color.a, indices, attributesOffset, triResult.barycoord, triResult.side );
+							let objectIndex = ${ currentObjectIndex };
+							let opacity = ${ getHitOpacity }( ${ objects }[ objectIndex ].materialIndex, ${ objects }[ objectIndex ].color.a, indices, attributesOffset, vec3f( 1.0 - u - v, u, v ), sign( det ) );
 							if ( opacity <= 0.0 ) {
 
 								continue;
 
 							}
 
-							result.didHit = true;
-							result.dist = triResult.dist;
-							result.normal = triResult.normal;
-							result.side = triResult.side;
-							result.barycoord = triResult.barycoord;
-							result.indices = vec4u( indices, ti );
-
+							${ closest } = dist;
+							${ closestHit } = vec3f( u, v, det );
+							${ closestTriangle } = ti;
+							${ closestObject } = objectIndex;
 							didHit = true;
 
 						}
@@ -452,51 +401,86 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 			`,
 		} );
 
+		// bounded by the ray's "maxDist" and the distance of a hit already in the result - 0 means unbounded
+		const raycastFirstHit = wgslTagFn/* wgsl */`
+			fn raycastFirstHit( ray: ${ rayStruct }, result: ptr<function, ${ intersectionResultStruct }> ) -> bool {
+
+				let maxDist = select( 3.402823e38, ray.maxDist, ray.maxDist > 0.0 );
+				${ closest } = select( maxDist, min( maxDist, result.dist ), result.didHit );
+				if ( ! ${ firstHitTraversal }( ${ toTraversalRay }( ray.origin, ray.direction, maxDist, 1.0 ), result ) ) {
+
+					return false;
+
+				}
+
+				// derive the result from the closest hit, once the traversal is complete
+				let objectIndex = ${ closestObject };
+				let indexOffset = ${ objects }[ objectIndex ].indexOffset;
+				let attributesOffset = ${ objects }[ objectIndex ].attributesOffset;
+				let ti = ${ closestTriangle };
+				let uvd = ${ closestHit };
+				let triangle = ${ fns.getTriangle }( ti, indexOffset, attributesOffset );
+				result.didHit = true;
+				result.dist = ${ closest };
+				result.side = sign( uvd.z );
+				result.barycoord = vec3f( 1.0 - uvd.x - uvd.y, uvd.x, uvd.y );
+				result.normal = normalize( ( transpose( ${ objects }[ objectIndex ].inverseMatrixWorld ) * vec4f( result.side * cross( triangle[ 0 ], triangle[ 1 ] ), 0.0 ) ).xyz );
+				result.indices = vec4u( ${ fns.getTriangleIndices }( ti, indexOffset ), ti );
+				result.objectIndex = objectIndex;
+				return true;
+
+			}
+		`;
+		raycastFirstHit.outputType = intersectionResultStruct;
+		raycastFirstHit.functionName = 'raycastFirstHit';
+		fns.raycastFirstHit = raycastFirstHit;
+
 		// shadow rays hit both sides, pass through the objects not visible to them and partially transparent
 		// surfaces, and stop at the first opaque hit
-		// TODO: shadow rays could use a thinner result struct with only the occlusion fields, building the
-		// shared bounds test and result transform for each struct
-		fns.raycastShadow = this.getShapecastFn( {
-			...raycastOptions,
-			name: 'raycastShadow',
+		// TODO: shadow rays could use a thinner result struct with only the occlusion fields
+		const shadowTraversal = this.getShapecastFn( {
+			name: 'raycastShadowTraversal',
+			shapeStruct: traversalRayStruct,
+			resultStruct: intersectionResultStruct,
+			transformShapeFn,
+
+			nodeDistanceFn: wgslTagFn/* wgsl */`
+				fn shadowNodeDistance( ray: ${ traversalRayStruct }, node: ${ bvhNodeStruct }, result: ptr<function, ${ intersectionResultStruct }> ) -> vec4f {
+
+					let dist = ${ rayNodeDistance }( ray, node ) * ray.distScale;
+					return select( dist, vec4f( - 1.0 ), dist >= vec4f( ray.maxDist ) );
+
+				}
+			`,
 			intersectRangeFn: wgslTagFn/* wgsl */`
-				fn intersectShadowRange( ray: ${ rayStruct }, offset: u32, count: u32, indexOffset: u32, attributesOffset: u32, result: ptr<function, ${ intersectionResultStruct }> ) -> u32 {
+				fn intersectShadowRange( ray: ${ traversalRayStruct }, offset: u32, count: u32, indexOffset: u32, attributesOffset: u32, result: ptr<function, ${ intersectionResultStruct }> ) -> u32 {
 
 					for ( var ti = offset; ti < offset + count; ti = ti + 1u ) {
 
-						let indices = ${ fns.getTriangleIndices }( ti, indexOffset );
-						${ this.inlineTriangles ? wgslTagCode`
-						let triangle = ${ fns.getTriangle }( ti, indexOffset, attributesOffset );
-						let a = triangle[ 2 ];
-						let b = a + triangle[ 0 ];
-						let c = a + triangle[ 1 ];
-					` : wgslTagCode`
-						let a = ${ fns.getVertexPosition }( indices.x, attributesOffset );
-						let b = ${ fns.getVertexPosition }( indices.y, attributesOffset );
-						let c = ${ fns.getVertexPosition }( indices.z, attributesOffset );
-					` }
+						${ testTriangle() }
+						if ( isHit && dist < ray.maxDist ) {
 
-						var triResult = ${ intersectRayTriangle }( ray, a, b, c, 0.0 );
-						triResult.dist *= ${ scratchRayScalar };
-						if ( triResult.didHit && ( ray.maxDist <= 0.0 || triResult.dist < ray.maxDist ) ) {
-
-							let object = ${ storage.objects }[ ${ currentObjectIndex } ];
+							let objectIndex = ${ currentObjectIndex };
+							let materialIndex = ${ objects }[ objectIndex ].materialIndex;
+							let objectAlpha = ${ objects }[ objectIndex ].color.a;
+							let barycoord = vec3f( 1.0 - u - v, u, v );
+							let side = sign( det );
 
 							// pass fog volume boundaries, in any order: entering adds the fog's optical depth back from
 							// the fog shadow distance, and leaving takes it away
 							${ ifFeature( 'FOG' )/* wgsl */`
-								let medium = ${ getMaterialMedium }( object.materialIndex );
+								let medium = ${ getMaterialMedium }( materialIndex );
 								if ( medium.fogVolume ) {
 
-									let depth = medium.extinction * ( ${ getFogShadowDistanceFn }( ray.maxDist ) - triResult.dist );
-									result.fogDepth += select( - depth, depth, triResult.side > 0.0 );
+									let depth = medium.extinction * ( ${ getFogShadowDistanceFn }( ray.maxDist ) - dist );
+									result.fogDepth += select( - depth, depth, side > 0.0 );
 									continue;
 
 								}
 							` }
 
 							// faces on either side block the light, past fully transparent and alpha tested surfaces
-							let opacity = ${ getHitOpacity }( object.materialIndex, object.color.a, indices, attributesOffset, triResult.barycoord, 0.0 );
+							let opacity = ${ getHitOpacity }( materialIndex, objectAlpha, indices, attributesOffset, barycoord, 0.0 );
 							if ( opacity <= 0.0 ) {
 
 								continue;
@@ -506,9 +490,9 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 							// skip the objects not visible to shadow rays. Record the share of bsdf rays this face
 							// would stop on the side the material renders: all of them if it's opaque, its opacity if
 							// it's partially transparent
-							if ( object.visibleToShadowRays == 0u ) {
+							if ( ${ objects }[ objectIndex ].visibleToShadowRays == 0u ) {
 
-								let sideOpacity = ${ getHitOpacity }( object.materialIndex, object.color.a, indices, attributesOffset, triResult.barycoord, triResult.side );
+								let sideOpacity = ${ getHitOpacity }( materialIndex, objectAlpha, indices, attributesOffset, barycoord, side );
 								result.skippedOcclusion += ( 1.0 - result.skippedOcclusion ) * sideOpacity;
 								continue;
 
@@ -525,6 +509,7 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 
 							// the first opaque hit ends the whole traversal
 							result.didHit = true;
+							result.objectIndex = objectIndex;
 							return ${ STOP_TRAVERSAL }u;
 
 						}
@@ -537,64 +522,59 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 			`,
 		} );
 
+		const raycastShadow = wgslTagFn/* wgsl */`
+			fn raycastShadow( ray: ${ rayStruct }, result: ptr<function, ${ intersectionResultStruct }> ) -> bool {
+
+				let maxDist = select( 3.402823e38, ray.maxDist, ray.maxDist > 0.0 );
+				return ${ shadowTraversal }( ${ toTraversalRay }( ray.origin, ray.direction, maxDist, 1.0 ), result );
+
+			}
+		`;
+		raycastShadow.outputType = intersectionResultStruct;
+		raycastShadow.functionName = 'raycastShadow';
+		fns.raycastShadow = raycastShadow;
+
 		// The nearest volume hit past "minDist"
-		fns.raycastVolumeHit = this.getShapecastFn( {
-			name: 'raycastVolumeHit',
-			shapeStruct: rayStruct,
+		const volumeTraversal = this.getShapecastFn( {
+			name: 'raycastVolumeHitTraversal',
+			shapeStruct: traversalRayStruct,
 			resultStruct: volumeHitStruct,
 
-			octantFn: raycastOptions.octantFn,
-			nodeHitsFn: wgslTagFn/* wgsl */`
-				fn volumeRayNodeHits( ray: ${ rayStruct }, node: ${ bvhNodeStruct }, octinv4: u32, result: ptr<function, ${ volumeHitStruct }> ) -> u32 {
+			nodeDistanceFn: wgslTagFn/* wgsl */`
+				fn volumeNodeDistance( ray: ${ traversalRayStruct }, node: ${ bvhNodeStruct }, result: ptr<function, ${ volumeHitStruct }> ) -> vec4f {
 
-					let limit = select( 3.402823e38, result.dist, result.didHit );
-					return ${ safeNodeHits }( ray, node, octinv4, ${ scratchRayScalar }, limit );
+					let dist = ${ rayNodeDistance }( ray, node ) * ray.distScale;
+					return select( dist, vec4f( - 1.0 ), dist >= vec4f( ${ closest } ) );
 
 				}
 			`,
-
 			intersectRangeFn: wgslTagFn/* wgsl */`
-				fn intersectVolumeRange( ray: ${ rayStruct }, offset: u32, count: u32, indexOffset: u32, attributesOffset: u32, result: ptr<function, ${ volumeHitStruct }> ) -> u32 {
-
-					let object = ${ storage.objects }[ ${ currentObjectIndex } ];
+				fn intersectVolumeRange( ray: ${ traversalRayStruct }, offset: u32, count: u32, indexOffset: u32, attributesOffset: u32, result: ptr<function, ${ volumeHitStruct }> ) -> u32 {
 
 					var didHit = false;
 					for ( var ti = offset; ti < offset + count; ti = ti + 1u ) {
 
-						let indices = ${ fns.getTriangleIndices }( ti, indexOffset );
-						${ this.inlineTriangles ? wgslTagCode`
-						let triangle = ${ fns.getTriangle }( ti, indexOffset, attributesOffset );
-						let a = triangle[ 2 ];
-						let b = a + triangle[ 0 ];
-						let c = a + triangle[ 1 ];
-					` : wgslTagCode`
-						let a = ${ fns.getVertexPosition }( indices.x, attributesOffset );
-						let b = ${ fns.getVertexPosition }( indices.y, attributesOffset );
-						let c = ${ fns.getVertexPosition }( indices.z, attributesOffset );
-					` }
+						${ testTriangle() }
+						if ( isHit && dist > result.minDist && dist < ${ closest } ) {
 
-						var triResult = ${ intersectRayTriangle }( ray, a, b, c, 0.0 );
-						triResult.dist *= ${ scratchRayScalar };
-						if ( ! triResult.didHit || triResult.dist <= result.minDist || ( result.didHit && triResult.dist >= result.dist ) ) {
+							// fully transparent and alpha tested surfaces on either side are passed
+							let objectIndex = ${ currentObjectIndex };
+							let materialIndex = ${ objects }[ objectIndex ].materialIndex;
+							let opacity = ${ getHitOpacity }( materialIndex, ${ objects }[ objectIndex ].color.a, indices, attributesOffset, vec3f( 1.0 - u - v, u, v ), 0.0 );
+							if ( opacity <= 0.0 ) {
 
-							continue;
+								continue;
 
-						}
+							}
 
-						// fully transparent and alpha tested surfaces on either side are passed
-						let opacity = ${ getHitOpacity }( object.materialIndex, object.color.a, indices, attributesOffset, triResult.barycoord, 0.0 );
-						if ( opacity <= 0.0 ) {
-
-							continue;
+							${ closest } = dist;
+							result.didHit = true;
+							result.materialIndex = materialIndex;
+							result.dist = dist;
+							result.side = sign( det );
+							didHit = true;
 
 						}
-
-						result.didHit = true;
-						result.materialIndex = object.materialIndex;
-						result.dist = triResult.dist;
-						result.side = triResult.side;
-
-						didHit = true;
 
 					}
 
@@ -604,15 +584,27 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 			`,
 			// objects that aren't volumes are skipped
 			transformShapeFn: wgslTagFn/* wgsl */`
-				fn transformVolumeRay( ray: ptr<function, ${ rayStruct }>, objectIndex: u32 ) -> bool {
+				fn transformVolumeRay( ray: ptr<function, ${ traversalRayStruct }>, objectIndex: u32 ) -> bool {
 
-					let isVolume = ${ getMaterialMedium }( ${ storage.objects }[ objectIndex ].materialIndex ).volume;
-					return isVolume && ${ raycastOptions.transformShapeFn }( ray, objectIndex );
+					let isVolume = ${ getMaterialMedium }( ${ objects }[ objectIndex ].materialIndex ).volume;
+					return isVolume && ${ transformShapeFn }( ray, objectIndex );
 
 				}
 			`,
-			resetShapeFn: raycastOptions.resetShapeFn,
 		} );
+
+		// the volume hits are not bounded by the ray's "maxDist"
+		const raycastVolumeHit = wgslTagFn/* wgsl */`
+			fn raycastVolumeHit( ray: ${ rayStruct }, result: ptr<function, ${ volumeHitStruct }> ) -> bool {
+
+				${ closest } = select( 3.402823e38, result.dist, result.didHit );
+				return ${ volumeTraversal }( ${ toTraversalRay }( ray.origin, ray.direction, 3.402823e38, 1.0 ), result );
+
+			}
+		`;
+		raycastVolumeHit.outputType = volumeHitStruct;
+		raycastVolumeHit.functionName = 'raycastVolumeHit';
+		fns.raycastVolumeHit = raycastVolumeHit;
 
 	}
 
