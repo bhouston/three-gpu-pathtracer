@@ -1,7 +1,7 @@
 import { BufferAttribute, BufferGeometry, StructTypeNode, Vector4, SkinnedMesh, Matrix3, Matrix4, Raycaster, Triangle, Vector3, MeshBasicMaterial, DoubleSide } from 'three/webgpu';
 import { BVHComputeData, intersectRayTriangle, bvhNodeStruct, rayStruct, wgslTagFn, wgslTagCode, contextProxyFn } from 'three-mesh-bvh/webgpu';
 import { float, uint } from 'three/tsl';
-import { rayNodeHits, toTraversalRay } from 'three-mesh-bvh/src/webgpu/shapecastFns/rayShapecastUtils.js';
+import { nodeHitMask, rayNodeHits, toTraversalRay } from 'three-mesh-bvh/src/webgpu/shapecastFns/rayShapecastUtils.js';
 import { SkinnedMeshBVH, MeshBVH, SAH, NOT_INTERSECTED, INTERSECTED, STOP_TRAVERSAL, OrientedBox } from 'three-mesh-bvh';
 import { getFogShadowDistanceFn } from './medium.wgsl.js';
 import { ifFeature } from './features.js';
@@ -297,6 +297,51 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 		const scratchRayScalar = float( 1.0 ).toVar( 'bvh_rayScalar' );
 
 
+		// The vectorized slab test loses precision at a parallel ray on a quantized face.
+		// Test those rare rays against decoded bounds using the exact parallel slab rule.
+		const safeNodeHits = wgslTagFn/* wgsl */`
+			fn pathSafeNodeHits( ray: ${ rayStruct }, node: ${ bvhNodeStruct }, octinv4: u32, scaleToWorld: f32, limit: f32 ) -> u32 {
+
+				if ( all( abs( ray.direction ) > vec3f( 1e-15 ) ) ) {
+
+					let prepared = ${ toTraversalRay }( ray.origin, ray.direction, ray.maxDist, scaleToWorld );
+					return ${ rayNodeHits }( prepared, node, octinv4, limit );
+
+				}
+
+				let exponents = ( vec3u( node.exponents ) >> vec3u( 0u, 8u, 16u ) ) & vec3u( 0xffu );
+				let scale = bitcast<vec3f>( exponents << vec3u( 23u ) );
+				let parallel = ray.direction == vec3f( 0.0 );
+				let invDir = 1.0 / select( ray.direction, vec3f( 1.0 ), parallel );
+				var mask = 0u;
+				for ( var h = 0u; h < 2u; h ++ ) {
+
+					var hits = vec4<bool>( false );
+					for ( var i = 0u; i < 4u; i ++ ) {
+
+						let shift = 8u * i;
+						let low = vec3u( node.lo[ h ], node.lo[ h + 2u ], node.lo[ h + 4u ] );
+						let high = vec3u( node.hi[ h ], node.hi[ h + 2u ], node.hi[ h + 4u ] );
+						let boxMin = node.origin + vec3f( ( low >> vec3u( shift ) ) & vec3u( 255u ) ) * scale;
+						let boxMax = node.origin + vec3f( ( high >> vec3u( shift ) ) & vec3u( 255u ) ) * scale;
+						if ( any( boxMin > boxMax ) || any( parallel & ( ( ray.origin < boxMin ) | ( ray.origin > boxMax ) ) ) ) { continue; }
+						let a = ( boxMin - ray.origin ) * invDir;
+						let b = ( boxMax - ray.origin ) * invDir;
+						let lower = select( min( a, b ), vec3f( - 3.402823e38 ), parallel );
+						let upper = select( max( a, b ), vec3f( 3.402823e38 ), parallel );
+						let t0 = max( max( max( lower.x, lower.y ), lower.z ), 0.0 );
+						let t1 = min( min( upper.x, upper.y ), upper.z );
+						hits[ i ] = t1 >= t0 && t0 * scaleToWorld <= limit;
+
+					}
+					mask |= ${ nodeHitMask }( node.childMeta[ h ], octinv4, hits );
+
+				}
+				return mask;
+
+			}
+		`;
+
 		// the traversal shared by the first hit and shadow rays, bounded by the ray's "maxDist" - 0 means unbounded
 		const raycastOptions = {
 			shapeStruct: rayStruct,
@@ -314,8 +359,7 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 
 					var limit = select( 3.402823e38, ray.maxDist, ray.maxDist > 0.0 );
 					if ( result.didHit ) { limit = min( limit, result.dist ); }
-					let prepared = ${ toTraversalRay }( ray.origin, ray.direction, ray.maxDist, ${ scratchRayScalar } );
-					return ${ rayNodeHits }( prepared, node, octinv4, limit );
+					return ${ safeNodeHits }( ray, node, octinv4, ${ scratchRayScalar }, limit );
 
 				}
 			`,
@@ -504,8 +548,7 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 				fn volumeRayNodeHits( ray: ${ rayStruct }, node: ${ bvhNodeStruct }, octinv4: u32, result: ptr<function, ${ volumeHitStruct }> ) -> u32 {
 
 					let limit = select( 3.402823e38, result.dist, result.didHit );
-					let prepared = ${ toTraversalRay }( ray.origin, ray.direction, ray.maxDist, ${ scratchRayScalar } );
-					return ${ rayNodeHits }( prepared, node, octinv4, limit );
+					return ${ safeNodeHits }( ray, node, octinv4, ${ scratchRayScalar }, limit );
 
 				}
 			`,
