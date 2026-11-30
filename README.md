@@ -54,7 +54,8 @@ Path tracing project using [three-mesh-bvh](https://github.com/gkjohnson/three-m
 
 To run and modify the examples locally, make sure you have Node and NPM installed. Check the supported versions in [the test configuration](./.github/workflows/node.js.yml).
 
-- To install dependencies, run `npm install`
+- Initialize the pinned three-mesh-bvh checkout with `git-dedup submodule update --init --recursive`, then run `npm install` and `npm run prepare:bvh` to generate its source and worker bundles. This experimental branch uses the fork at PR #17; downstream applications must resolve `three-mesh-bvh` to the same revision.
+- WebGPU uses inline BVH triangles by default; set `pathTracer.inlineBVHTriangles = false` before `setScene` to reduce memory use. Spatial splits remain disabled because duplicate references need further validation for transparent and emissive geometry.
 - To start the demos run `npm start`
 - Visit `http://localhost:5173/<demo-name.html>`
 

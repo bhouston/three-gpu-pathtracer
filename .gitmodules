@@ -1,0 +1,3 @@
+[submodule "submodules/three-mesh-bvh"]
+	path = submodules/three-mesh-bvh
+	url = https://github.com/bhouston/three-mesh-bvh.git
