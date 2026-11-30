@@ -1,6 +1,7 @@
 import { BufferAttribute, BufferGeometry, StructTypeNode, Vector4, SkinnedMesh, Matrix3, Matrix4, Raycaster, Triangle, Vector3, MeshBasicMaterial, DoubleSide } from 'three/webgpu';
-import { BVHComputeData, intersectRayTriangle, bvhNodeBoundsStruct, rayStruct, wgslTagFn, wgslTagCode, contextProxyFn } from 'three-mesh-bvh/webgpu';
+import { BVHComputeData, intersectRayTriangle, bvhNodeStruct, rayStruct, wgslTagFn, wgslTagCode, contextProxyFn } from 'three-mesh-bvh/webgpu';
 import { float, uint } from 'three/tsl';
+import { rayNodeHits, toTraversalRay } from 'three-mesh-bvh/src/webgpu/shapecastFns/rayShapecastUtils.js';
 import { SkinnedMeshBVH, MeshBVH, SAH, NOT_INTERSECTED, INTERSECTED, STOP_TRAVERSAL, OrientedBox } from 'three-mesh-bvh';
 import { getFogShadowDistanceFn } from './medium.wgsl.js';
 import { ifFeature } from './features.js';
@@ -295,44 +296,6 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 		const currentObjectIndex = uint().toVar( 'bvh_objectIndex' );
 		const scratchRayScalar = float( 1.0 ).toVar( 'bvh_rayScalar' );
 
-		// the world distance at which the ray enters the bounds, or - 1 when it misses them
-		const rayBoundsDistance = wgslTagFn/* wgsl */`
-			fn rayBoundsDistance( ray: ${ rayStruct }, bounds: ${ bvhNodeBoundsStruct } ) -> f32 {
-
-				let boundsMin = vec3( bounds.min[0], bounds.min[1], bounds.min[2] );
-				let boundsMax = vec3( bounds.max[0], bounds.max[1], bounds.max[2] );
-
-				// avoid 0 * infinity for rays parallel to a slab and on its boundary, as in three-mesh-bvh
-				let parallel = ray.direction == vec3f( 0.0 );
-				if ( any( parallel & ( ( ray.origin < boundsMin ) | ( ray.origin > boundsMax ) ) ) ) {
-
-					return - 1.0;
-
-				}
-
-				let invDir = 1.0 / select( ray.direction, vec3f( 1.0 ), parallel );
-				let tMinPlane = ( boundsMin - ray.origin ) * invDir;
-				let tMaxPlane = ( boundsMax - ray.origin ) * invDir;
-
-				// parallel axes never limit the slab interval
-				const FLT_MAX = 3.402823e38;
-				let tMinHit = select( min( tMinPlane, tMaxPlane ), vec3f( - FLT_MAX ), parallel );
-				let tMaxHit = select( max( tMinPlane, tMaxPlane ), vec3f( FLT_MAX ), parallel );
-
-				let t0 = max( max( tMinHit.x, tMinHit.y ), tMinHit.z );
-				let t1 = min( min( tMaxHit.x, tMaxHit.y ), tMaxHit.z );
-
-				let dist = max( t0, 0.0 );
-				if ( t1 < dist ) {
-
-					return - 1.0;
-
-				}
-
-				return dist * ${ scratchRayScalar };
-
-			}
-		`;
 
 		// the traversal shared by the first hit and shadow rays, bounded by the ray's "maxDist" - 0 means unbounded
 		const raycastOptions = {
@@ -346,31 +309,17 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 
 				}
 			`,
-			intersectsBoundsFn: wgslTagFn/* wgsl */`
-				fn rayIntersectsBounds( ray: ${ rayStruct }, bounds: ${ bvhNodeBoundsStruct }, result: ptr<function, ${ intersectionResultStruct }> ) -> u32 {
+			nodeHitsFn: wgslTagFn/* wgsl */`
+				fn pathRayNodeHits( ray: ${ rayStruct }, node: ${ bvhNodeStruct }, octinv4: u32, result: ptr<function, ${ intersectionResultStruct }> ) -> u32 {
 
-					let dist = ${ rayBoundsDistance }( ray, bounds );
-					if ( dist < 0.0 ) {
-
-						return 0u;
-
-					} else if ( ray.maxDist > 0.0 && dist >= ray.maxDist ) {
-
-						return 0u;
-
-					} else if ( result.didHit && dist >= result.dist ) {
-
-						return 0u;
-
-					} else {
-
-						return 1u;
-
-					}
+					var limit = select( 3.402823e38, ray.maxDist, ray.maxDist > 0.0 );
+					if ( result.didHit ) { limit = min( limit, result.dist ); }
+					let prepared = ${ toTraversalRay }( ray.origin, ray.direction, ray.maxDist, ${ scratchRayScalar } );
+					return ${ rayNodeHits }( prepared, node, octinv4, limit );
 
 				}
-
 			`,
+
 			transformShapeFn: wgslTagFn/* wgsl */`
 				fn transformRay( ray: ptr<function, ${ rayStruct }>, objectIndex: u32 ) -> bool {
 
@@ -551,20 +500,16 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 			resultStruct: volumeHitStruct,
 
 			octantFn: raycastOptions.octantFn,
-			intersectsBoundsFn: wgslTagFn/* wgsl */`
-				fn volumeRayIntersectsBounds( ray: ${ rayStruct }, bounds: ${ bvhNodeBoundsStruct }, result: ptr<function, ${ volumeHitStruct }> ) -> u32 {
+			nodeHitsFn: wgslTagFn/* wgsl */`
+				fn volumeRayNodeHits( ray: ${ rayStruct }, node: ${ bvhNodeStruct }, octinv4: u32, result: ptr<function, ${ volumeHitStruct }> ) -> u32 {
 
-					let dist = ${ rayBoundsDistance }( ray, bounds );
-					if ( dist < 0.0 || ( result.didHit && dist >= result.dist ) ) {
-
-						return 0u;
-
-					}
-
-					return 1u;
+					let limit = select( 3.402823e38, result.dist, result.didHit );
+					let prepared = ${ toTraversalRay }( ray.origin, ray.direction, ray.maxDist, ${ scratchRayScalar } );
+					return ${ rayNodeHits }( prepared, node, octinv4, limit );
 
 				}
 			`,
+
 			intersectRangeFn: wgslTagFn/* wgsl */`
 				fn intersectVolumeRange( ray: ${ rayStruct }, offset: u32, count: u32, indexOffset: u32, attributesOffset: u32, result: ptr<function, ${ volumeHitStruct }> ) -> u32 {
 
