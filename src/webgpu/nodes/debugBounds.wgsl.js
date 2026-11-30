@@ -1,6 +1,6 @@
 import { Matrix4, StructTypeNode } from 'three/webgpu';
 import { uniform, uint, float } from 'three/tsl';
-import { wgslTagFn, ndcToCameraRay, rayStruct, bvhNodeBoundsStruct, bvhNodeStruct, intersectRayTriangle } from 'three-mesh-bvh/webgpu';
+import { wgslTagFn, ndcToCameraRay, rayStruct, bvhNodeBoundsStruct, intersectRayTriangle } from 'three-mesh-bvh/webgpu';
 
 // blue -> cyan -> green -> yellow -> red heat ramp shared by the debug visualizations
 export const heatColorFn = wgslTagFn/* wgsl */`
@@ -55,10 +55,10 @@ export function getDebugBoundsFunction( bvhData, shadingModel ) {
 	const materialSide = float( 0.0 ).toVar( 'bvh_debugMaterialSide' );
 
 	// front-to-back child ordering: descend the child the ray reaches first
-	const getBoundsOrder = wgslTagFn/* wgsl */`
-		fn debugGetBoundsOrder( ray: ${ rayStruct }, splitAxis: u32, node: ${ bvhNodeStruct } ) -> bool {
+	const getOctant = wgslTagFn/* wgsl */`
+		fn debugGetOctant( ray: ${ rayStruct } ) -> u32 {
 
-			return ray.direction[ splitAxis ] >= 0.0;
+			return dot( vec3u( ray.direction < vec3f( 0.0 ) ), vec3u( 4u, 2u, 1u ) );
 
 		}
 	`;
@@ -185,7 +185,7 @@ export function getDebugBoundsFunction( bvhData, shadingModel ) {
 		shapeStruct: rayStruct,
 		resultStruct: debugBoundsResultStruct,
 
-		boundsOrderFn: getBoundsOrder,
+		octantFn: getOctant,
 		intersectsBoundsFn: intersectsBounds,
 		intersectRangeFn: intersectRange,
 		transformShapeFn: transformRay,

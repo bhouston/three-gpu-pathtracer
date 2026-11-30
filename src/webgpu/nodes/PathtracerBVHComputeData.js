@@ -1,5 +1,5 @@
 import { BufferAttribute, BufferGeometry, StructTypeNode, Vector4, SkinnedMesh, Matrix3, Matrix4, Raycaster, Triangle, Vector3, MeshBasicMaterial, DoubleSide } from 'three/webgpu';
-import { BVHComputeData, intersectRayTriangle, bvhNodeBoundsStruct, bvhNodeStruct, rayStruct, wgslTagFn, wgslTagCode, contextProxyFn } from 'three-mesh-bvh/webgpu';
+import { BVHComputeData, intersectRayTriangle, bvhNodeBoundsStruct, rayStruct, wgslTagFn, wgslTagCode, contextProxyFn } from 'three-mesh-bvh/webgpu';
 import { float, uint } from 'three/tsl';
 import { SkinnedMeshBVH, MeshBVH, SAH, NOT_INTERSECTED, INTERSECTED, STOP_TRAVERSAL, OrientedBox } from 'three-mesh-bvh';
 import { getFogShadowDistanceFn } from './medium.wgsl.js';
@@ -339,10 +339,10 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 			shapeStruct: rayStruct,
 			resultStruct: intersectionResultStruct,
 
-			boundsOrderFn: wgslTagFn/* wgsl */`
-				fn getBoundsOrder( ray: ${ rayStruct }, splitAxis: u32, node: ${ bvhNodeStruct } ) -> bool {
+			octantFn: wgslTagFn/* wgsl */`
+				fn rayOctant( ray: ${ rayStruct } ) -> u32 {
 
-					return ray.direction[ splitAxis ] >= 0.0;
+					return dot( vec3u( ray.direction < vec3f( 0.0 ) ), vec3u( 4u, 2u, 1u ) );
 
 				}
 			`,
@@ -550,7 +550,7 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 			shapeStruct: rayStruct,
 			resultStruct: volumeHitStruct,
 
-			boundsOrderFn: raycastOptions.boundsOrderFn,
+			octantFn: raycastOptions.octantFn,
 			intersectsBoundsFn: wgslTagFn/* wgsl */`
 				fn volumeRayIntersectsBounds( ray: ${ rayStruct }, bounds: ${ bvhNodeBoundsStruct }, result: ptr<function, ${ volumeHitStruct }> ) -> u32 {
 
